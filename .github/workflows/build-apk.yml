@@ -12,6 +12,10 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.5
+      - name: Add Material Components dependency
+        run: |
+          sed -i '/^dependencies {/a \    implementation "com.google.android.material:material:1.11.0"' app/build.gradle
+          grep -n "google.android.material" app/build.gradle
       - run: gradle assembleDebug --no-daemon -Pandroid.useAndroidX=true -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g"
       - uses: actions/upload-artifact@v4
         with:
