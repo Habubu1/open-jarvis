@@ -15,9 +15,93 @@ jobs:
       - name: Add Material Components dependency
         run: |
           sed -i '/^dependencies {/a \    implementation "com.google.android.material:material:1.11.0"' app/build.gradle
-          grep -n "google.android.material" app/build.gradle
+      - name: Fix source code bugs
+        run: |
+          cat > /tmp/patch.py <<'PYEOF'
+          import re, pathlib
+          base = pathlib.Path("app/src/main/java/com/openjarvis")
+
+          def edit(rel, fn):
+              p = base / rel
+              s = p.read_text()
+              n = fn(s)
+              assert n != s, "no change: " + rel
+              p.write_text(n)
+
+          # 1. AgentCore: unclosed executeTask brace + invalid label
+          def agent(s):
+              s = s.replace("return@taskMutex.withLock", "return@withLock")
+              s = s.replace("\n    suspend fun testConnection", "\n    }\n\n    suspend fun testConnection", 1)
+              return s
+          edit("agent/AgentCore.kt", agent)
+
+          # 2. MCPClient: garbage in RequestBody.create
+          edit("mcp/MCPClient.kt", lambda s: s.replace('"application/json".toByteArray().to okhttp3', 'okhttp3'))
+
+          # 3. TaskNodeDao: query ignored :command parameter
+          edit("graphify/nodes/TaskNodeDao.kt", lambda s: s.replace(
+              'ORDER BY timestamp DESC LIMIT :limit")\n    suspend fun getTasksByCommand',
+              'WHERE command = :command ORDER BY timestamp DESC LIMIT :limit")\n    suspend fun getTasksByCommand'))
+
+          # 4. AutomationDB: DAO must use the entity, not the sealed-class model
+          def autodb(s):
+              s = re.sub(r'@Dao\ninterface AutomationDao \{.*?\n\}\n', '''@Dao
+          interface AutomationEntityDao {
+              @Query("SELECT * FROM automations ORDER BY name")
+              suspend fun getAll(): List<AutomationEntity>
+
+              @Query("SELECT * FROM automations WHERE id = :id")
+              suspend fun getById(id: String): AutomationEntity?
+
+              @Insert(onConflict = OnConflictStrategy.REPLACE)
+              suspend fun insert(entity: AutomationEntity)
+
+              @Update
+              suspend fun update(entity: AutomationEntity)
+
+              @Query("DELETE FROM automations WHERE id = :id")
+              suspend fun delete(id: String)
+          }
+
+          class AutomationDao(private val d: AutomationEntityDao) {
+              suspend fun getAll(): List<AutomationManager.Automation> = d.getAll().map { it.toModel() }
+              suspend fun getById(id: String): AutomationManager.Automation? = d.getById(id)?.toModel()
+              suspend fun insert(a: AutomationManager.Automation) = d.insert(a.toEntity())
+              suspend fun update(a: AutomationManager.Automation) = d.update(a.toEntity())
+              suspend fun delete(id: String) = d.delete(id)
+          }
+
+          fun AutomationEntity.toModel(): AutomationManager.Automation {
+              val sched: AutomationManager.AutomationSchedule = when (scheduleType) {
+                  "weekly" -> AutomationManager.AutomationSchedule.Weekly(scheduleDayOfWeek, scheduleHour, scheduleMinute)
+                  "interval" -> AutomationManager.AutomationSchedule.Interval(scheduleIntervalMs)
+                  "once" -> AutomationManager.AutomationSchedule.Once(scheduleIntervalMs)
+                  else -> AutomationManager.AutomationSchedule.Daily(scheduleHour, scheduleMinute)
+              }
+              return AutomationManager.Automation(id, name, command, sched, enabled, lastRun, lastResult, runCount)
+          }
+
+          fun AutomationManager.Automation.toEntity(): AutomationEntity {
+              var type = "daily"; var h = 0; var m = 0; var dow = 0; var ms = 0L
+              when (val sc = schedule) {
+                  is AutomationManager.AutomationSchedule.Daily -> { type = "daily"; h = sc.hour; m = sc.minute }
+                  is AutomationManager.AutomationSchedule.Weekly -> { type = "weekly"; dow = sc.dayOfWeek; h = sc.hour; m = sc.minute }
+                  is AutomationManager.AutomationSchedule.Interval -> { type = "interval"; ms = sc.intervalMs }
+                  is AutomationManager.AutomationSchedule.Once -> { type = "once"; ms = sc.atMs }
+              }
+              return AutomationEntity(id, name, command, type, h, m, dow, ms, enabled, lastRun, lastResult, runCount)
+          }
+          ''', s, count=1, flags=re.S)
+              s = s.replace("abstract fun automationDao(): AutomationDao", "abstract fun entityDao(): AutomationEntityDao\n    fun automationDao(): AutomationDao = AutomationDao(entityDao())")
+              s = s.replace("@Database(entities = [AutomationEntity::class], version = 1)", "@Database(entities = [AutomationEntity::class], version = 1, exportSchema = false)")
+              return s
+          edit("automation/AutomationDB.kt", autodb)
+          print("patched ok")
+          PYEOF
+          python3 /tmp/patch.py
       - run: gradle assembleDebug --no-daemon -Pandroid.useAndroidX=true -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g"
       - uses: actions/upload-artifact@v4
         with:
           name: open-jarvis-apk
           path: app/build/outputs/apk/debug/*.apk
+          
